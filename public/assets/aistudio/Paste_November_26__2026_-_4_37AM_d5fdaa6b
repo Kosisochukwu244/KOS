@@ -1,0 +1,170 @@
+# Build prompt — Kdroid dashboard: live-demo platform
+
+You are working in the repo `kdroidDashboard` (Next.js 16 App Router, React 19, TypeScript, Tailwind 4 + DaisyUI 5, Supabase via `@supabase/ssr`, deployed on Vercel at https://kdroid-dashboard.vercel.app). Create branch `demo-platform`. Read the entire repo before changing anything, and commit after every numbered section.
+
+## 0. Context
+
+**Kdroid** is an autonomous crop-scouting ground robot (Waveshare UGV Beast + Raspberry Pi 5). It photographs crops (tomato for this build), a vision-language model classifies each photo, and results sync to this dashboard (Supabase tables `farms`, `robots`, `scout_records`; storage bucket `scout-images`). The dashboard has views for Overview, Needs Attention, Field Map, Gallery and plant detail.
+
+The robot runs its own service, **not part of your task**. It sends heartbeats, polls the `robot_commands` table and writes captures. You build the dashboard and the database side. Section 10 defines the contract the robot service must follow.
+
+**The live demo this app must support (on stage, time is tight):**
+1. Anyone in the audience signs up or logs in on their own phone or laptop. No QR code, no email verification.
+2. **One audience user at a time** gets "the turn". I (the presenter, who is the admin) see all users and can **admit**, **end a turn**, **remove** or **restore** users.
+3. The active user taps **Check my crop health**. I am on stage holding a tomato in front of Kdroid's camera. The robot snaps it, classifies it, and the result appears on that user's screen automatically.
+4. The active user can also tap **Deploy Kdroid** (autodrive): the robot drives a short distance, stops, checks for a crop. If a crop is in view, healthy or diseased, it captures and classifies it. If there is no crop, it turns and keeps moving. Results stream to the user's screen. They can **Stop** at any time. I can disable Deploy from the admin console.
+5. A manual **Test drive** button (P0): the active user, whether an audience member or a judge, can drive Kdroid around the room from their phone with a virtual joystick, just for fun. It is strictly speed-limited, lease-based (the robot halts by itself when input stops) and switchable by the admin.
+6. AI analytics, a downloadable report and AI-recommended fixes for crop problems.
+
+Priorities, in order: **P0** sections 1–6 and 10–11. **P1** sections 7–8. **P2** section 9. If time is short, finish P0 completely before starting P1.
+
+**You cannot run SQL on my Supabase project.** Write migrations as files and, in your final summary, list exactly what I must run and toggle (for example Authentication → Providers → Email → "Confirm email" OFF).
+
+## 1. Baseline requirements (verify each in the repo; fix what is missing)
+- **Open sign-up with no email verification.** The sign-up form (name, email, password) must land the user in the app immediately. Keep the code path that handles a missing session with a clear message pointing at the Supabase "Confirm email" toggle.
+- **No placeholder or stock images anywhere.** Only real crop photos (from `scout_records` / Supabase Storage) or my own real photos. Remove every `picsum.photos` URL. `ScoutImage` must fall back to a neutral, original inline-SVG leaf, never a stock photo.
+- **Seed script safety.** `scripts/seed.ts` must never delete real captures: restrict its delete to `capture_id like 'gv-%'`, remove picsum URLs (use `image_url: null`), and require a `--demo` flag. Add `supabase/cleanup_demo_data.sql` containing `delete from public.scout_records where capture_id like 'gv-%';` with an explanatory comment.
+- **Robot status from heartbeat, not from a stored label.** Derive from `robots.last_seen_at`: under 20 s = LIVE, under 5 min = IDLE, otherwise OFFLINE. Show `robots.state`, `battery_pct` (or "–"), and the heartbeat age in readable units ("12 s ago", "3 months ago", "No heartbeat yet", never "146028m ago").
+- **Auth cookie errors.** If `supabase.auth.getUser()` returns `refresh_token_not_found` (stale cookie), the session helper must sign out, clear the cookies, and treat the visitor as signed out instead of logging errors on every request.
+- **Fonts: self-host with Fontsource** (`@fontsource-variable/space-grotesk`, `@fontsource-variable/jetbrains-mono`). Do NOT use `next/font/google`; it fails in this project under Turbopack ("Can't resolve '@vercel/turbopack-next/internal/font/google/font'").
+- **Where grid position is missing** (`row_number`/`plant_index` null, as with robot-driven captures), show "Run <short run id> · #<seq>" and `distance_m` if present, else the capture time. Never show "Location unknown". On the Field Map, render records with no grid position in a "Scout run timeline" strip (one dot per capture, coloured by status, ordered by `seq`/time).
+
+## 2. Database migration (next number in `supabase/migrations/`, fully idempotent)
+It must work whether or not earlier migrations created these objects: use `create table if not exists`, `add column if not exists`, `drop policy if exists`, and for the CHECK constraint on `robot_commands.command` drop `robot_commands_command_check` if it exists, delete rows whose `command` is not in the new list (they are transient), then re-add it.
+
+**Tables and columns**
+- `robots`: ensure `state text`, `battery_pct int`, `last_error text`.
+- `scout_records`: ensure `scout_run_id text`, `seq int`, `distance_m double precision`, `command_id uuid`, `ai_recommendation jsonb`.
+- `profiles`: `user_id uuid primary key references auth.users(id) on delete cascade`, `email text`, `display_name text`, `status text not null default 'new' check (status in ('new','waiting','active','done','removed'))`, `queued_at timestamptz`, `turn_started_at timestamptz`, `turn_ends_at timestamptz`, `turn_ended_at timestamptz`, `created_at timestamptz default now()`.
+  - **One active user at a time, enforced by the database:** `create unique index if not exists profiles_one_active on public.profiles ((true)) where status = 'active';`
+- `demo_settings` (singleton row, `id int primary key default 1 check (id = 1)`): `turn_minutes int default 3`, `auto_admit_next bool default false`, `allow_deploy bool default false`, `allow_test_drive bool default false`, `test_drive_max_mps real default 0.2` (v_max, maximum forward speed in m/s), `test_drive_max_rad_s real default 0.8` (w_max, maximum turn rate in rad/s), `open_for_requests bool default true`. Insert the row if missing.
+- `robot_commands`: `id uuid pk default gen_random_uuid()`, `robot_id text`, `command text not null` with allowed values **`snap_and_classify, deploy_autodrive, test_drive_start, test_drive_stop, stop, estop, clear_estop`**, `payload jsonb default '{}'`, `user_id uuid references auth.users(id) on delete set null`, `issued_by text` (a label like `admin` or `user ab12`, **never an email**), `status text not null default 'pending' check in ('pending','acked','done','failed')`, `stage text`, `result text`, `created_at`, `updated_at`. Index on `(robot_id, status)` and `(user_id, created_at desc)`.
+- `robot_events`: `id uuid pk`, `robot_id text`, `level text check in ('info','warn','error')`, `message text`, `created_at`.
+- `robot_drive` (one row per robot; the live test-drive "lease"): `robot_id text primary key`, `x real not null default 0` (forward/back intent, −1 to 1), `z real not null default 0` (turn intent, −1 to 1, positive = turn left), `seq bigint not null default 0`, `lease_ms int not null default 600`, `user_id uuid`, `updated_at timestamptz default now()`. Insert the row for the robot if missing. Server-only access.
+- `ai_insights`: `id uuid pk`, `scope text`, `data_hash text unique`, `content jsonb`, `created_at`.
+
+**Functions** (plpgsql, `security definer`, `set search_path = public`, and `revoke execute ... from public, anon, authenticated` so only the service role can call them):
+- `admit_user(p_user uuid, p_minutes int)`: in one transaction, set any current `active` profile to `done` (`turn_ended_at = now()`), then set the target to `active` with `turn_started_at = now()` and `turn_ends_at = now() + p_minutes minutes`. Reject users with status `removed`.
+- `end_turn()`: set the current `active` profile to `done` with `turn_ended_at = now()`. Return the user id it ended (or null).
+
+**RLS** (enable on every table above):
+- `profiles`: a user may SELECT only their own row. No client writes.
+- `robot_commands`: a user may SELECT only rows where `user_id = auth.uid()`. No client writes.
+- `robot_events`, `robot_drive`, `ai_insights`, `demo_settings`: no client policies (server-only through the service-role client).
+- `farms`, `robots`, `scout_records`: authenticated users may SELECT (keep existing policies); no client writes.
+
+**Realtime:** add `scout_records`, `robots`, `robot_commands`, `profiles` to `supabase_realtime` only where not already members (use a `DO` block checking `pg_publication_tables`).
+
+Update `src/lib/types.ts` to match.
+
+## 3. Identity, roles and the one-at-a-time turn system (server-enforced)
+- **Admin** = email listed in env `ADMIN_EMAILS` (comma-separated, case-insensitive, server-side only). Also accept `OPERATOR_EMAILS` as an alias if the repo already uses that name. Re-check on **every** admin route and page, server-side.
+- **Profile creation:** on first authenticated request to anything under `/dashboard`, upsert the user's `profiles` row using the admin client (`display_name` from `user_metadata.full_name`, else the email's local part).
+- **Removed users:** if the profile status is `removed`, `/dashboard` layout renders a calm "Your access has been removed" page and signs the user out. They cannot use any route.
+- **Turn lifecycle (statuses):** `new` → user taps **Join the queue** → `waiting` (with `queued_at`) → admin **admits** (or auto-admit) → `active` → ends by timer, by the user tapping **I'm done**, or by admin **End turn** → `done`. A `done` user can join the queue again. Admin can **Remove** (block), **Restore**, or **Delete permanently** (`supabase.auth.admin.deleteUser`).
+- **Server helpers** (in `src/lib/turns.ts`): `getActiveTurn()`, `admit(userId)`, `endTurn()`, `requestTurn(userId)`. `getActiveTurn()` performs lazy expiry: if `turn_ends_at` has passed, call `end_turn()`, enqueue a `stop` command, and if `demo_settings.auto_admit_next` is true, admit the oldest `waiting` user. Every status poll and command route calls it, so no cron is needed.
+- **Safety invariant:** whenever a turn ends (timer, user, admin, removal, deletion), the server inserts a `stop` command for the robot and zeroes the test-drive lease (`robot_drive`: x = 0, z = 0, `seq` + 1).
+- Ordinary users see only first names of others in the queue, never emails.
+
+## 4. Live page for audience users: `/dashboard/live` (all signed-in users; added to the nav as "Kdroid Live")
+A mobile-first state machine driven by the user's own `profiles` row (Realtime on that row, plus a 2 s poll fallback):
+- **new**: big **Join the queue** button, one-line explanation. If `open_for_requests` is false, say requests are closed.
+- **waiting**: "You're #N in line" (live), first names of those ahead, a calm animation.
+- **active**: turn timer (countdown from `turn_ends_at`) and the controls below.
+- **done**: thanks, **View my results** (records captured between `turn_started_at` and `turn_ended_at`), **Download my report**, **Join again**.
+- **removed**: blocked page (section 3).
+
+**Controls while active** (large, 56 px tall, white + green):
+1. **Check my crop health** (primary). Sends `snap_and_classify`. Show a progress timeline using the command's `status` and optional `stage` (Requested → Robot is capturing → Analysing → Done); subscribe to that `robot_commands` row (Realtime) with a 2 s poll fallback. When the command reaches `done`, fetch the `scout_records` row whose `command_id` equals the command id, and show a **result card**: the real photo in a HUD-corner frame, status pill (Healthy / Diseased / Not a tomato), disease guess, ripeness, confidence, the model's one-line note, and a **Get recommended fix** button (section 7). If nothing arrives in 30 s, show "Taking longer than expected", an inline **Try again**, and keep the timeline visible. If the model says the image is not the target crop, say so plainly and never invent a diagnosis.
+2. **Deploy Kdroid** / **Stop**. Shown only when `demo_settings.allow_deploy` is true. Sends `deploy_autodrive` / `stop`. While deployed, show the robot's live state label (DRIVING, CHECKING, CAPTURING, ANALYSING, TURNING, MANUAL, BLOCKED, STOPPED, ESTOPPED, IDLE) from `robots.state`, and a live feed of new captures (Realtime INSERT on `scout_records`, filtered to `captured_at >= turn_started_at`), each as a compact result card.
+3. **Test drive** (manual driving, just for fun). Shown only when `demo_settings.allow_test_drive` is true and autodrive is not running. Tapping it sends `test_drive_start`; once the robot state is MANUAL, open the full-screen driving pad described in section 5b. **Exit test drive** sends `test_drive_stop`.
+4. **Emergency stop** (always visible, red). Sends `estop`. Active users can trigger it but cannot clear it.
+5. **I'm done** (ends their own turn).
+
+A persistent banner: robot status pill (LIVE/IDLE/OFFLINE) and "Robot is moving, keep clear" while its state is DRIVING, TURNING or MANUAL. If the robot is not LIVE, disable Check my crop health, Deploy and Test drive with the reason shown.
+
+## 5. Command API (all writes server-side)
+`POST /api/robot/command` with body `{command}`:
+1. Verify the session server-side; load the profile; reject `removed`.
+2. **Who may send what:** admin may send any command. A non-admin must be the current `active` user (checked from the database, never from client claims, after `getActiveTurn()`), and may send only `snap_and_classify`, `deploy_autodrive` (only if `allow_deploy`), `test_drive_start` / `test_drive_stop` (only if `allow_test_drive`), `stop` and `estop`. Nobody but admin sends `clear_estop`.
+3. Reject unknown commands. Ignore any client-supplied payload; the server sets the payload.
+4. Robot must be LIVE (except `stop`, `estop` and `test_drive_stop`, which are always accepted and never rate-limited). Reject `deploy_autodrive` and `test_drive_start` while the robot state is ESTOPPED. Reject `test_drive_start` while autodrive is running (tell the user to Stop first) and `deploy_autodrive` while the state is MANUAL.
+5. **Rate limits:** only one `snap_and_classify` in flight (`pending` or `acked`) at a time (return 409 with a friendly message); at least 3 s between any two non-stop commands per user.
+6. Insert into `robot_commands` with `user_id` and `issued_by` (`admin` or `user ab12`, 4 random hex characters from the user id, never an email). Return the row.
+- Set `Cache-Control: no-store` on all these routes. Add `export const maxDuration = 30`.
+
+### 5b. Test drive: `POST /api/robot/drive` (lease-based manual driving)
+Body `{x, z}`: x = forward/back intent (−1 to 1), z = turn intent (−1 to 1, positive turns left). The server:
+1. Verifies the session and role. A non-admin must be the current active user. Requires `allow_test_drive` (admin is always allowed), robot LIVE, robot state MANUAL, not ESTOPPED.
+2. Clamps x and z to [−1, 1], applies a deadzone of 0.1, rounds to 2 decimals, and ignores everything else in the body. The server never accepts or sends physical speeds. The robot converts intents itself: v_x = x · v_max (forward speed, m/s) and w_z = z · w_max (turn rate, rad/s), where v_max = `test_drive_max_mps` and w_max = `test_drive_max_rad_s`.
+3. Upserts the `robot_drive` row: new x, z, `user_id`, `seq = seq + 1`, `updated_at = now()`.
+4. Allows at most 8 requests per second per user (429 beyond that) and returns immediately without waiting for the robot. `Cache-Control: no-store`.
+
+**Lease rule (the dead-man):** an intent is valid only for `lease_ms` (600 ms) after the robot first sees a new `seq`. When updates stop (finger lifted, signal lost, tab closed), the robot halts by itself within `lease_ms`. Never design this around database timestamps; clocks differ.
+
+**Driving pad UI (phone, full screen, landscape-friendly):** a virtual joystick (pointer events, `touch-action: none`; vertical = x, horizontal = z, deadzone 0.15), plus WASD/arrow keys on desktop and the Gamepad API when a pad is connected. While input is non-zero, POST every 200 ms. On release send `{x: 0, z: 0}` immediately. Also send zero on `pointercancel`, `blur`, `visibilitychange` (hidden) and `pagehide` (use `fetch` with `keepalive: true` for that last zero). Show: robot state (MANUAL), the speed caps ("Max 0.2 m/s"), a latency pill (round trip of the last POST: Good under 600 ms, otherwise Laggy), the turn timer, a huge red STOP and an **Exit test drive** button. Auto-exit (`test_drive_stop`) after 30 s without input. No video feed is needed: the driver watches the robot in the room.
+
+## 6. Admin console: `/dashboard/admin` (admin only; add to the nav only for admins; fold in and redirect any existing control page)
+Poll the server every 2–3 s for admin data (admins cannot Realtime-read other users' rows under the RLS above).
+- **Now playing** card: active user's name and email, countdown, **+1 min**, **End turn**.
+- **Users table**: name, email, status badge, signed up, queued time, actions **Admit**, **End turn** (if active), **Remove**, **Restore**, **Delete permanently** (confirm dialog). Search box. Waiting users sorted by `queued_at`. A prominent **Admit next** button for the first in line.
+- **Robot panel**: status pill, state, battery, heartbeat age, and admin buttons: Snap now, Deploy, Test drive (opens the same pad), Stop, **EMERGENCY STOP**, Clear E-stop. Red note: "Keep people clear of the robot. Physical kill switch within reach."
+- **Settings**: turn length (1–10 min, default 3), **Auto-admit next** (off by default), **Allow Deploy** (off by default), **Allow Test drive** (off by default), the test-drive speed cap (0.05 to 0.30 m/s, default 0.2) and turn-rate cap (0.2 to 1.2 rad/s, default 0.8), **Open for requests**. Writes go to `demo_settings`; changes apply immediately.
+- **Event log**: last 30 `robot_events`, newest first, auto-refresh.
+- **Counters**: users signed up, turns taken, snaps, deploys, plants flagged.
+
+## 7. AI insights, report and recommended fixes (P1)
+- **Text-generation service** `src/lib/ai/generateText.ts` behind one function, `generateText(prompt): Promise<string>`, with adapter selection by env `AI_PROVIDER`. Adapter A: any OpenAI-compatible endpoint (`LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`). Adapter B: Cyberwave's model endpoint `POST https://api.cyberwave.com/api/v1/mlmodels/{CYBERWAVE_MODEL_UUID}/run` (body field `prompt`; response text in `output`; model UUID `b46f01c6-be38-4936-806b-cf398329e96c`). **I have not verified that Cyberwave accepts a text-only prompt, and you do not know its auth header. Do not guess it. Ask me before enabling adapter B.** Keys are server-only. Timeout 25 s with one retry.
+- **`/dashboard/insights`** (any signed-in user): KPI row, health-mix gauge, disease frequency bars, health trend across scout runs, confidence distribution, AI summary card, prioritised actions. Filters: date range, run, "my results only".
+- **`POST /api/insights/generate`** (signed-in, 5 per hour per user): build compact aggregates plus the most relevant flagged records, hash them, return the cached `ai_insights` row if the hash matches, else call `generateText` and cache. Required JSON: `{summary, risk_level: low|moderate|high, findings: [], actions: [{priority: urgent|this_week|monitor, action, why, timing}], monitoring: [], limitations}`. Parse defensively; on malformed output retry once, then show a friendly error.
+- **Prompt rules for any recommendation:** use only the supplied data; state uncertainty and confidence; prefer integrated pest management, sanitation, irrigation and airflow changes, follow-up scouting and isolating affected plants; **no pesticide brand names and no dosages**; tell the farmer to confirm with a local agricultural extension officer before any treatment; plain language for a smallholder farmer. Render under every recommendation: "AI-generated guidance from camera images. Verify with an agronomist before acting."
+- **Per-plant fix:** `POST /api/insights/plant` (signed-in; users may only request fixes for records they can see) writes to `scout_records.ai_recommendation` and reuses it afterwards. Buttons on the plant detail page and the live result card.
+- **Report:** **Download report (PDF)** and **Download CSV**. Try `@react-pdf/renderer` in a route handler with built-in Helvetica only. If it does not build on Next 16 / React 19, fall back to `/dashboard/insights/print` with `@media print` styles and a "Save as PDF" button. Contents: farm, robot, date range, KPIs, health mix, disease table, top flagged plants with photos (skip a photo if its fetch fails), AI summary, actions, the disclaimer, "Generated by Kdroid".
+
+## 8. Public landing page `/` and visual design (P1)
+**Look:** white and green, precision-agriculture control-room feel. Tokens (put in `globals.css` and the DaisyUI theme): page `#FFFFFF`; soft section tint `#F4FAF6`; hairline `#DCE8E0`; ink `#0B1A10`; muted `#55665B`; brand fills `#16A34A`; brand as text `#15803D`; deep green headings `#0B5D33`; live accent `#84CC16`. Status: healthy `#16A34A`, diseased `#DC2626`, caution `#F59E0B`, n/a `#94A3B8`. Always pair colour with a label or icon. Headings Space Grotesk; numbers, IDs and timestamps JetBrains Mono. Cards white with 1px hairline and 16 px radius; scout photos get HUD corner brackets and a mono caption (capture id, time, confidence); pills are mono uppercase. Motion subtle (live-dot pulse, scan sweep, 150 ms hovers), respect `prefers-reduced-motion`. Minimum text 16 px, tap targets ≥ 44 px. Mobile-first.
+
+**Inspiration (look at these for layout and pacing; copy no text, imagery, logos or trademarks):** taranis.com (especially /field-scouting/), farmqa.com/scouting, earthsense.co, sagarobotics.com, burro.ai, aerobotics.com. Borrow structure only: a thin dark utility bar above a white header; clean uppercase nav; one high-contrast CTA; a full-width hero with a green gradient over a real field photo; a big bold headline; an **angled bottom edge with a diagonal hatch stripe**; large dark-green section headings; images framed with an offset green border; a circular gauge overlay on an image; alternating image/text sections; a results band; a closing CTA. Our CTA is brand green, never orange.
+
+**Imagery must be real:** my robot photos from the Kdroid repo (https://github.com/Kosisochukwu244/Kdroid, folder `img_assets/`; copy `ugv_l1_ed.jpg` and `ugv_l3.jpg` into `public/`), real tomato captures from `scout_records`, or original inline SVG. No stock photos.
+
+**Sections:** (1) utility bar: Log in · GitHub · Contact; (2) header: logo, nav (Product, How it works, Live demo, Results, About), CTA **Try Kdroid** → `/signup`; (3) hero with headline, one-line sub, two buttons (**Try Kdroid**, **See the dashboard**) and a small LIVE/OFFLINE robot chip from the real `robots` row; (4) the sticky phone scroll story below; (5) feature grid: Autodrive scouting · Check my crop health · AI recommendations · Field map · One-click report · Works offline-first; (6) how it works in 4 steps with a connector line (Drive → Check → Classify → Report); (7) results band from real data only (plants scouted, captures, diseased plants found, runs; revalidate every 5 min; omit the band if there is no data; never invent numbers); (8) closing CTA; (9) footer.
+
+**Sticky phone scroll story (the signature element).** A tall section (about 480vh desktop, 400vh mobile) containing a `position: sticky` stage. Left: step captions that scroll. Right (above the captions below 1024 px): a CSS-drawn generic phone frame (no brand device art) showing a mini version of the real app, driven by scroll progress p from 0 to 1 using one `useScrollProgress` hook (passive scroll listener + `requestAnimationFrame`; no animation library). Seven steps mirroring autodrive: (1) tap **Deploy Kdroid**, status flips OFFLINE → LIVE; (2) the robot dot travels along an SVG field path (position via `getPointAtLength`); (3) it stops and **checks** for a crop with a scan sweep; (4) **no crop → it turns and keeps moving**; (5) **crop found → capture** (photo snaps into a HUD frame); (6) **diagnosis** card animates in (status, disease guess, confidence, ripeness, note); (7) it lands in Needs Attention and a **Download report** button pulses. Use a real tomato capture from `scout_records` (server-fetched, revalidated), else files in `public/story/`, else an original inline SVG tomato. Add the caption "Simulated walkthrough using a real Kdroid capture". Under `prefers-reduced-motion` render the seven steps as a static vertical sequence. On mobile the phone sticks to the top 55 % of the viewport and captions scroll below. No layout shift, no horizontal scroll.
+
+Apply the same white-and-green HUD styling across the authenticated app (sidebar, header, Overview, Needs Attention, Field Map, Gallery, plant detail, login and sign-up).
+
+## 9. Preflight and stage view (P2)
+- **`/dashboard/preflight`** (admin): a live checklist with green/red and timings: Supabase read, storage upload test, robot heartbeat age and state, `demo_settings` readable, AI text generation (only if configured), report generation, and "a test command round-trip" (insert a harmless `stop`, expect `acked` within 5 s). **Run again** button.
+- **`/dashboard/stage`** (admin, full screen, projector-readable, base font ≥ 28 px, white background, **no QR code**): "Now playing: <first name>" with the timer, robot state, the latest result card (photo, status, disease), and the queue length. Realtime.
+
+## 10. Contract with the robot service (do not implement; keep names exact, document it in `docs/ROBOT_CONTRACT.md`)
+- **Heartbeat** every ~5 s: update `robots` row `last_seen_at`, `state`, `battery_pct`, `last_error`. States: `IDLE, DRIVING, CHECKING, CAPTURING, ANALYSING, TURNING, MANUAL, BLOCKED, STOPPED, ESTOPPED`.
+- **Commands:** poll `robot_commands` where `status = 'pending'` about every second; set `acked`, then `done` or `failed` with `result`; optionally set `stage` (`capturing`, `analysing`, `syncing`).
+- `snap_and_classify`: capture one frame now, classify it, save it, sync the record to `scout_records` with `command_id` = the command's id, then mark the command `done` with `result` = the `capture_id`.
+- `deploy_autodrive` (**autodrive**): repeat: drive a short distance, stop, check the camera for a tomato crop; **if a crop is in view (healthy or diseased) capture and classify it and sync it; if no crop is in view, turn and keep moving.** Obstacle → state `BLOCKED` and wait. Continues until `stop`, `estop` or a failure.
+- `stop`: finish the current motion burst, then `STOPPED`/`IDLE`. `estop`: zero the motors immediately and latch `ESTOPPED` until `clear_estop`.
+- `test_drive_start`: enter state `MANUAL`, halt any autonomy, and start polling the `robot_drive` row about every 150–200 ms (only while MANUAL, so the database is not hit constantly). `test_drive_stop`: halt the motors, leave MANUAL (state `IDLE`) and stop the fast polling.
+- While MANUAL, apply the lease rule: when the robot sees a `seq` larger than the last one it has seen, it starts a local timer of `lease_ms` (its own clock, never database timestamps) and drives at v_x = x · v_max and w_z = z · w_max, using the caps from `demo_settings` but never exceeding its own hard-coded maximums (take the lower of the two). If the timer expires with no newer `seq`, it halts. `stop`, `estop` and an update with x = 0 and z = 0 halt it immediately.
+- Captures made during autodrive are inserted into `scout_records` with `scout_run_id`, `seq` and `distance_m`.
+
+## 11. Development tool: fake robot (so the whole flow is testable without hardware)
+Add `scripts/fake-robot.ts` and `npm run fake-robot` (service-role client, loads `.env.local`). It simulates the robot service from section 10: heartbeats every 5 s; polls pending commands; on `snap_and_classify` sets `stage` capturing → analysing, waits ~3 s, inserts a `scout_records` row (`capture_id` prefixed `fake-`, `command_id` set, tomato, random plausible status/confidence, `image_url` uploaded from an optional local file given by `FAKE_IMAGE` else `null`), then marks the command `done`; on `deploy_autodrive` cycles DRIVING → CHECKING → (no crop: TURNING) or (crop: CAPTURING → ANALYSING + a new `fake-` record) every few seconds until `stop`; handles `test_drive_start` / `test_drive_stop` (state MANUAL; while MANUAL it polls `robot_drive`, applies the lease rule and prints the simulated v_x and w_z); honours `estop`/`clear_estop`. Document that `delete from scout_records where capture_id like 'fake-%'` removes its data. It must refuse to run unless `--confirm` is passed.
+
+## 12. Security checklist (verify each; report results)
+- No secret in any client bundle (`SUPABASE_SERVICE_ROLE_KEY`, `LLM_API_KEY`, `CYBERWAVE_API_KEY`).
+- Every privileged route re-checks identity and role server-side; the active-user check reads the database.
+- Validate and whitelist all inputs; never concatenate user strings into SQL; `Cache-Control: no-store` on session, command and admin APIs.
+- Open sign-up means any signed-up user can read scout data (existing behaviour). Document that in the README: only the single admitted user can command the robot.
+- Admin emails and user emails are visible only to admins.
+- Test drive is double-guarded: the server accepts only normalised intents (never physical speeds), and the robot enforces its own hard maximum plus the lease timeout, so a lost connection always stops it.
+
+## 13. Env vars (document in `.env.local.example` and the README)
+`NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `ADMIN_EMAILS`, `CROP_NAME=tomato`, `AI_PROVIDER`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `CYBERWAVE_API_KEY`, `CYBERWAVE_MODEL_UUID`. Allowed new dependencies: the two Fontsource packages and optionally `@react-pdf/renderer`. Anything else, tell me why first.
+
+## 14. Quality gate and deliverables
+- `npm run lint` and `npm run build` pass.
+- Check at 390 px and 1440 px: no horizontal scroll, AA contrast, tap targets ≥ 44 px, reduced motion respected, landing page mobile Lighthouse performance ≥ 85.
+- Write `docs/DEMO_TEST.md`: with `npm run fake-robot` running, (1) user A signs up and joins the queue; (2) admin admits A; (3) A taps Check my crop health and sees the result; (4) admin enables Allow Deploy; A deploys, sees captures stream in, stops; (4b) admin enables Allow Test drive; A starts a test drive, pushes the joystick (the fake robot prints v_x and w_z), lets go, the fake robot halts within `lease_ms`, and A exits; (5) admin admits user B, which ends A's turn and issues a `stop`; (6) admin removes B and B is blocked; (7) insights, report PDF/CSV and per-plant fix work; (8) preflight is green.
+- Update the README (env vars, migration, roles, demo flow, safety rules, robot contract link).
+- Finish with a summary listing every file changed, the SQL I must run and settings I must toggle, what you verified, and what you could not test without the real robot or an AI key.

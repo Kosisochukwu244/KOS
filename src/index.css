@@ -1,0 +1,148 @@
+@import "@fontsource-variable/space-grotesk";
+@import "@fontsource-variable/jetbrains-mono";
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Space Grotesk Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Space Grotesk Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono Variable", ui-monospace, SFMono-Regular, monospace;
+
+  --color-page: #FFFFFF;
+  --color-tint: #F4FAF6;
+  --color-hairline: #DCE8E0;
+  --color-ink: #0B1A10;
+  --color-muted: #55665B;
+  --color-brand: #16A34A;
+  --color-brand-text: #15803D;
+  --color-deep: #0B5D33;
+  --color-live: #84CC16;
+
+  --color-healthy: #16A34A;
+  --color-diseased: #DC2626;
+  --color-caution: #F59E0B;
+  --color-na: #94A3B8;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: #FFFFFF;
+    color: #0B1A10;
+    font-size: 16px;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    overflow-x: clip;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Precision-ag card */
+.kd-card {
+  background-color: #FFFFFF;
+  border: 1px solid #DCE8E0;
+  border-radius: 16px;
+}
+
+/* HUD photo corner brackets */
+.hud-corners {
+  position: relative;
+}
+.hud-corners::before,
+.hud-corners::after {
+  content: "";
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  pointer-events: none;
+  z-index: 2;
+}
+.hud-corners::before {
+  top: 8px;
+  left: 8px;
+  border-top: 2px solid #84CC16;
+  border-left: 2px solid #84CC16;
+}
+.hud-corners::after {
+  bottom: 38px;
+  right: 8px;
+  border-bottom: 2px solid #84CC16;
+  border-right: 2px solid #84CC16;
+}
+
+/* Diagonal hatch stripe for hero bottom edge */
+.hatch-stripe {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(22, 163, 74, 0.16),
+    rgba(22, 163, 74, 0.16) 6px,
+    transparent 6px,
+    transparent 12px
+  );
+}
+
+/* Subtle live dot & scan sweep */
+@keyframes livePulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(1.25);
+  }
+}
+
+@keyframes scanSweep {
+  0% {
+    transform: translateY(-100%);
+  }
+  100% {
+    transform: translateY(300%);
+  }
+}
+
+.animate-live-dot {
+  animation: livePulse 2s ease-in-out infinite;
+}
+
+.animate-scan-sweep {
+  animation: scanSweep 2.2s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .animate-live-dot,
+  .animate-scan-sweep,
+  .animate-pulse {
+    animation: none !important;
+  }
+  * {
+    transition-duration: 0.01ms !important;
+  }
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #FFFFFF !important;
+    color: #0B1A10 !important;
+  }
+  .kd-card {
+    break-inside: avoid;
+    border-color: #CBD5E1 !important;
+  }
+}
